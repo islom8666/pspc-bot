@@ -1,5 +1,5 @@
 # PS.PC — PSN OFFLINE kanalini @psakkaunt bilan sinxronlash (GitHub Actions uchun)
-# - yangi postlarni ko'chiradi (narxga o'yinlar soniga qarab +10/+20/+30/+40$, kontakt almashtiriladi)
+# - yangi postlarni ko'chiradi (narx +40$, kontakt almashtiriladi)
 # - manba kanalda o'chirilgan postlarni sizning kanalingizdan ham o'chiradi
 import os, re, json, asyncio
 from telethon import TelegramClient, errors
@@ -11,20 +11,7 @@ SESSION = os.environ["SESSION"]
 SOURCE = int(os.environ.get("SOURCE", "-1002567127698"))  # PSN OFFLINE
 TARGET = os.environ["TARGET"]                              # @psakkaunt
 CONTACT = os.environ.get("CONTACT", "📩 Buyurtma uchun: @PSPC_admin")
-
-# Narx qo'shimchasi o'yinlar soniga qarab:
-#   1–2 ta o'yin  -> +10$
-#   3–4 ta o'yin  -> +20$
-#   5–8 ta o'yin  -> +30$
-#   9+ ta o'yin   -> +40$
-def extra_usd(games_count):
-    if games_count <= 2:
-        return 10
-    if games_count <= 4:
-        return 20
-    if games_count <= 8:
-        return 30
-    return 40
+ADD_USD = float(os.environ.get("ADD_USD", "20"))
 STATE = "last_id.txt"      # ichida JSON saqlanadi: oxirgi id + postlar xaritasi
 MAX_PER_RUN = 25           # bir ishga tushishda eng ko'pi bilan shuncha yangi post
 
@@ -35,9 +22,9 @@ USERNAME_RE = re.compile(r'(?:https?://)?t\.me/\S+|@\w{4,}')
 PHONE_RE = re.compile(r'\+?\d[\d\s\-()]{8,}\d')
 
 
-def add_price(m, add):
+def add_price(m):
     num = m.group('a') or m.group('b')
-    val = float(num.replace(',', '.')) + add
+    val = float(num.replace(',', '.')) + ADD_USD
     new = str(int(val)) if val.is_integer() else f"{val:.2f}"
     return m.group('pre') + new if m.group('a') else new + m.group('post')
 
@@ -63,16 +50,7 @@ def fix_text(text):
     text = SEP_LINE_RE.sub('', text)
     text = USERNAME_RE.sub('', text)
     text = PHONE_RE.sub('', text)
-
-    # Avval o'yinlarni sanaymiz (narx va "Only PS5" qatorlaridan tashqari hamma qator = o'yin)
-    raw = [l.strip() for l in text.splitlines() if l.strip()]
-    n_games = sum(1 for l in raw
-                  if not re.search(r'price|narx|цена', l, re.I)
-                  and not re.fullmatch(r'only\s*ps\s*[45]', l, re.I))
-    add = extra_usd(n_games)
-    print(f"O'yinlar soni: {n_games} -> +{add}$")
-
-    text = PRICE_RE.sub(lambda m: add_price(m, add), text)
+    text = PRICE_RE.sub(add_price, text)
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     price = [cut_price(l) for l in lines if re.search(r'price|narx|цена', l, re.I)]
     only = [l for l in lines if re.fullmatch(r'only\s*ps\s*[45]', l, re.I)]
@@ -138,8 +116,30 @@ async def main():
                     print("O'chirildi:", p["src"])
                 except Exception as e:
                     print("O'chirishda xato:", e)
-        state["posts"] = keep
+        # 2b) Takrorlarni olib tashlaymiz: bitta manba post uchun faqat bitta nusxa qoladi
+        seen, uniq, extra = set(), [], []
+        for p in keep:
+            key = tuple(p["src"])
+            if key in seen:
+                extra += p["tgt"]
+            else:
+                seen.add(key)
+                uniq.append(p)
+        state["posts"] = uniq
         save_state(state)
+
+        # 2c) Bizning kanaldagi "yetim" postlar (hech qaysi manba postga bog'lanmagan) o'chiriladi
+        tracked = {t for p in uniq for t in p["tgt"]}
+        orphans = [m.id async for m in client.iter_messages(TARGET)
+                   if not m.action and m.id not in tracked]
+        orphans = sorted(set(orphans + extra))
+        for i in range(0, len(orphans), 100):
+            try:
+                await client.delete_messages(TARGET, orphans[i:i + 100])
+            except Exception as e:
+                print("Yetimlarni o'chirishda xato:", e)
+        if orphans:
+            print("Ortiqcha/eski postlar o'chirildi:", len(orphans))
 
         # 3) Yangi postlarni ko'chiramiz (eskisidan yangisiga)
         new = sorted((m for m in all_msgs if m.id > state["last_id"]), key=lambda m: m.id)
